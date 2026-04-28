@@ -1,6 +1,7 @@
 /*
- * 局域网多人即时通讯系统 - 客户端核心管理器
+ * 局域网多人即时通讯系统 - 客户端核心管理器（重构版）
  * 功能：整合网络、消息、好友管理等所有客户端功能
+ * 改进：使用条件变量替代轮询等待，代码结构更清晰
  * 作者：课程作业项目
  * 日期：2024
  */
@@ -19,74 +20,106 @@
 #include <unordered_map>
 #include <functional>
 #include <mutex>
+#include <condition_variable>
+#include <chrono>
+#include <atomic>
+#include <future>
 
 // ==================== 事件回调类型定义 ====================
 
-// 登录结果回调
-using LoginCallback = std::function<void(bool success, const std::string& message, const UserInfo& userInfo)>;
-
-// 注册结果回调
-using RegisterCallback = std::function<void(bool success, const std::string& message, uint64_t userId)>;
-
-// 消息接收回调
 using ChatMessageCallback = std::function<void(const ChatMessage& message)>;
-
-// 好友列表更新回调
 using FriendListCallback = std::function<void(const std::vector<FriendInfo>& friends)>;
-
-// 用户状态变更回调
 using UserStatusCallback = std::function<void(uint64_t userId, const std::string& username, bool isOnline)>;
 
-// 操作结果回调
-using OperationCallback = std::function<void(bool success, const std::string& message)>;
+// ==================== 异步结果模板类 ====================
+
+template<typename T>
+class AsyncResult {
+private:
+    std::promise<T> m_promise;
+    std::future<T> m_future;
+    std::atomic<bool> m_ready;
+
+public:
+    AsyncResult() : m_ready(false) {
+        m_future = m_promise.get_future();
+    }
+    
+    // 禁止拷贝
+    AsyncResult(const AsyncResult&) = delete;
+    AsyncResult& operator=(const AsyncResult&) = delete;
+    
+    // 允许移动
+    AsyncResult(AsyncResult&& other) noexcept
+        : m_promise(std::move(other.m_promise)),
+          m_future(std::move(other.m_future)),
+          m_ready(other.m_ready.load()) {}
+    
+    // 设置结果
+    void setValue(const T& value) {
+        m_promise.set_value(value);
+        m_ready = true;
+    }
+    
+    // 等待结果（带超时）
+    std::future_status waitFor(int timeoutMs = 5000) {
+        return m_future.wait_for(std::chrono::milliseconds(timeoutMs));
+    }
+    
+    // 获取结果
+    T get() {
+        return m_future.get();
+    }
+    
+    // 检查是否已就绪
+    bool isReady() const {
+        return m_ready;
+    }
+};
+
+// ==================== 操作结果结构体 ====================
+
+struct OperationResult {
+    bool success;
+    std::string message;
+    uint64_t userId;
+    
+    OperationResult() : success(false), userId(0) {}
+    OperationResult(bool s, const std::string& m = "", uint64_t u = 0)
+        : success(s), message(m), userId(u) {}
+};
+
+struct LoginResult {
+    bool success;
+    std::string message;
+    UserInfo userInfo;
+    
+    LoginResult() : success(false) {}
+    LoginResult(bool s, const std::string& m, const UserInfo& u)
+        : success(s), message(m), userInfo(u) {}
+};
+
+// ==================== 待处理请求结构体 ====================
+
+struct PendingRequest {
+    uint32_t sequence;
+    MessageType requestType;
+    MessageType expectedResponseType;
+    std::shared_ptr<AsyncResult<json>> result;
+    
+    PendingRequest() : sequence(0), 
+                       requestType(MessageType::MSG_UNKNOWN),
+                       expectedResponseType(MessageType::MSG_UNKNOWN) {}
+};
 
 // ==================== 客户端管理器类 ====================
 
 class ClientManager {
-private:
-    std::shared_ptr<ClientNetworkManager> m_networkManager;
-    
-    // 当前登录用户信息
-    UserInfo m_currentUser;
-    std::atomic<bool> m_loggedIn;
-    
-    // 好友列表
-    std::unordered_map<uint64_t, FriendInfo> m_friends;
-    std::mutex m_friendsMutex;
-    
-    // 回调函数
-    LoginCallback m_loginCallback;
-    RegisterCallback m_registerCallback;
-    ChatMessageCallback m_chatMessageCallback;
-    FriendListCallback m_friendListCallback;
-    UserStatusCallback m_userStatusCallback;
-    ConnectionCallback m_connectionCallback;
-    
-    // 消息序列号
-    std::atomic<uint32_t> m_sequence;
-    
-    // 等待响应的请求
-    std::unordered_map<uint32_t, std::function<void(MessageType, const json&)>> m_pendingRequests;
-    std::mutex m_pendingMutex;
-
 public:
-    ClientManager() : m_loggedIn(false), m_sequence(1) {
-        m_networkManager = std::make_shared<ClientNetworkManager>();
-        
-        // 设置网络回调
-        m_networkManager->setMessageCallback(
-            [this](MessageType type, const json& body) {
-                onMessageReceived(type, body);
-            }
-        );
-        
-        m_networkManager->setConnectionCallback(
-            [this](bool connected, const std::string& message) {
-                if (m_connectionCallback) {
-                    m_connectionCallback(connected, message);
-                }
-            }
-        );
+    // 单例模式
+    static ClientManager& getInstance() {
+        static ClientManager instance;
+        return instance;
     }
     
     ~ClientManager() {
@@ -95,36 +128,151 @@ public:
     
     // ==================== 连接管理 ====================
     
-    // 连接到服务器
     bool connect(const std::string& ip, uint16_t port = DEFAULT_PORT) {
         return m_networkManager->connect(ip, port);
     }
     
-    // 断开连接
     void disconnect() {
         if (m_loggedIn) {
             logout();
         }
         m_networkManager->disconnect();
+        
+        // 清理所有待处理请求
+        std::lock_guard<std::mutex> lock(m_pendingMutex);
+        m_pendingRequests.clear();
     }
     
-    // 检查是否已连接
     bool isConnected() const {
         return m_networkManager->isConnected();
     }
     
-    // 设置连接状态回调
     void setConnectionCallback(ConnectionCallback callback) {
         m_connectionCallback = callback;
     }
     
-    // ==================== 用户认证 ====================
+    // ==================== 用户认证（同步API） ====================
     
-    // 注册
-    void registerUser(const std::string& username, 
-                      const std::string& password,
-                      const std::string& nickname = "",
-                      RegisterCallback callback = nullptr) {
+    OperationResult registerUserSync(const std::string& username,
+                                      const std::string& password,
+                                      const std::string& nickname = "",
+                                      int timeoutMs = 5000) {
+        json body;
+        body["username"] = username;
+        body["password"] = password;
+        if (!nickname.empty()) {
+            body["nickname"] = nickname;
+        }
+        
+        auto result = sendRequestWithResponse(
+            MessageType::MSG_REGISTER_REQUEST,
+            MessageType::MSG_REGISTER_RESPONSE,
+            body,
+            timeoutMs
+        );
+        
+        if (!result) {
+            return OperationResult(false, "Request timeout or error");
+        }
+        
+        ResponseCode code = result.value().value("code", ResponseCode::ERR_UNKNOWN);
+        std::string message = result.value().value("message", "");
+        uint64_t userId = 0;
+        
+        if (code == ResponseCode::SUCCESS && result.value().contains("data")) {
+            userId = result.value()["data"].value("userId", 0ULL);
+        }
+        
+        return OperationResult(code == ResponseCode::SUCCESS, message, userId);
+    }
+    
+    LoginResult loginSync(const std::string& username,
+                          const std::string& password,
+                          int timeoutMs = 5000) {
+        json body;
+        body["username"] = username;
+        body["password"] = password;
+        
+        auto result = sendRequestWithResponse(
+            MessageType::MSG_LOGIN_REQUEST,
+            MessageType::MSG_LOGIN_RESPONSE,
+            body,
+            timeoutMs
+        );
+        
+        if (!result) {
+            return LoginResult(false, "Request timeout or error", UserInfo());
+        }
+        
+        ResponseCode code = result.value().value("code", ResponseCode::ERR_UNKNOWN);
+        std::string message = result.value().value("message", "");
+        UserInfo userInfo;
+        
+        if (code == ResponseCode::SUCCESS && result.value().contains("data")) {
+            auto& data = result.value()["data"];
+            userInfo.userId = data.value("userId", 0ULL);
+            userInfo.username = data.value("username", "");
+            userInfo.nickname = data.value("nickname", "");
+            userInfo.avatar = data.value("avatar", "");
+            userInfo.signature = data.value("signature", "");
+            userInfo.status = UserStatus::ONLINE;
+            
+            m_currentUser = userInfo;
+            m_loggedIn = true;
+            
+            // 检查是否有离线消息
+            bool hasOffline = data.value("hasOfflineMessages", false);
+            if (hasOffline) {
+                getOfflineMessagesAsync();
+            }
+            
+            // 登录成功后获取好友列表
+            getFriendListAsync();
+        }
+        
+        return LoginResult(code == ResponseCode::SUCCESS, message, userInfo);
+    }
+    
+    OperationResult logoutSync(int timeoutMs = 3000) {
+        if (!m_loggedIn) {
+            return OperationResult(true, "Not logged in");
+        }
+        
+        auto result = sendRequestWithResponse(
+            MessageType::MSG_LOGOUT_REQUEST,
+            MessageType::MSG_LOGOUT_RESPONSE,
+            json{},
+            timeoutMs
+        );
+        
+        // 无论是否成功，都清理本地状态
+        m_loggedIn = false;
+        m_currentUser = UserInfo();
+        
+        {
+            std::lock_guard<std::mutex> lock(m_friendsMutex);
+            m_friends.clear();
+        }
+        
+        LOG_INFO("Logged out");
+        
+        if (!result) {
+            return OperationResult(true, "Logout local state cleared");
+        }
+        
+        ResponseCode code = result.value().value("code", ResponseCode::ERR_UNKNOWN);
+        std::string message = result.value().value("message", "");
+        
+        return OperationResult(code == ResponseCode::SUCCESS, message);
+    }
+    
+    // ==================== 用户认证（异步API） ====================
+    
+    void registerUserAsync(const std::string& username,
+                            const std::string& password,
+                            const std::string& nickname = "",
+                            std::function<void(OperationResult)> callback = nullptr) {
+        // 存储回调，响应到达时调用
         m_registerCallback = callback;
         
         json body;
@@ -137,10 +285,9 @@ public:
         m_networkManager->sendJsonMessage(MessageType::MSG_REGISTER_REQUEST, body);
     }
     
-    // 登录
-    void login(const std::string& username, 
-               const std::string& password,
-               LoginCallback callback = nullptr) {
+    void loginAsync(const std::string& username,
+                     const std::string& password,
+                     std::function<void(LoginResult)> callback = nullptr) {
         m_loginCallback = callback;
         
         json body;
@@ -150,39 +297,22 @@ public:
         m_networkManager->sendJsonMessage(MessageType::MSG_LOGIN_REQUEST, body);
     }
     
-    // 登出
     void logout() {
-        if (!m_loggedIn) return;
-        
-        m_networkManager->sendJsonMessage(MessageType::MSG_LOGOUT_REQUEST, json{});
-        
-        m_loggedIn = false;
-        m_currentUser = UserInfo();
-        
-        {
-            std::lock_guard<std::mutex> lock(m_friendsMutex);
-            m_friends.clear();
-        }
-        
-        LOG_INFO("Logged out");
+        logoutSync();
     }
     
-    // 检查是否已登录
     bool isLoggedIn() const {
         return m_loggedIn && m_networkManager->isConnected();
     }
     
-    // 获取当前用户信息
     UserInfo getCurrentUser() const {
         return m_currentUser;
     }
     
     // ==================== 好友管理 ====================
     
-    // 添加好友
-    void addFriend(const std::string& friendUsername,
-                   const std::string& groupName = "我的好友",
-                   OperationCallback callback = nullptr) {
+    void addFriendAsync(const std::string& friendUsername,
+                         const std::string& groupName = "我的好友") {
         json body;
         body["friendUsername"] = friendUsername;
         body["groupName"] = groupName;
@@ -190,40 +320,29 @@ public:
         m_networkManager->sendJsonMessage(MessageType::MSG_ADD_FRIEND_REQUEST, body);
     }
     
-    // 删除好友
-    void deleteFriend(uint64_t friendId,
-                      OperationCallback callback = nullptr) {
+    void deleteFriendAsync(uint64_t friendId) {
         json body;
         body["friendId"] = friendId;
         
         m_networkManager->sendJsonMessage(MessageType::MSG_DELETE_FRIEND, body);
     }
     
-    // 获取好友列表
-    void getFriendList(FriendListCallback callback = nullptr) {
-        m_friendListCallback = callback;
+    void getFriendListAsync(FriendListCallback callback = nullptr) {
+        if (callback) {
+            m_friendListCallback = callback;
+        }
         m_networkManager->sendJsonMessage(MessageType::MSG_GET_FRIEND_LIST, json{});
     }
     
-    // 添加到黑名单
-    void addToBlacklist(uint64_t targetUserId,
-                         OperationCallback callback = nullptr) {
-        json body;
-        body["targetUserId"] = targetUserId;
-        
-        m_networkManager->sendJsonMessage(MessageType::MSG_ADD_TO_BLACKLIST, body);
+    std::vector<FriendInfo> getCurrentFriendList() {
+        std::vector<FriendInfo> result;
+        std::lock_guard<std::mutex> lock(m_friendsMutex);
+        for (const auto& [id, info] : m_friends) {
+            result.push_back(info);
+        }
+        return result;
     }
     
-    // 从黑名单移除
-    void removeFromBlacklist(uint64_t targetUserId,
-                              OperationCallback callback = nullptr) {
-        json body;
-        body["targetUserId"] = targetUserId;
-        
-        m_networkManager->sendJsonMessage(MessageType::MSG_REMOVE_FROM_BLACKLIST, body);
-    }
-    
-    // 获取好友信息
     FriendInfo getFriendInfo(uint64_t friendId) {
         std::lock_guard<std::mutex> lock(m_friendsMutex);
         auto it = m_friends.find(friendId);
@@ -235,7 +354,6 @@ public:
     
     // ==================== 消息管理 ====================
     
-    // 发送私聊消息
     void sendPrivateMessage(uint64_t toUserId, const std::string& content) {
         if (!m_loggedIn) {
             LOG_WARN("Cannot send message: not logged in");
@@ -249,7 +367,6 @@ public:
         m_networkManager->sendJsonMessage(MessageType::MSG_PRIVATE_CHAT, body);
     }
     
-    // 发送群聊消息（广播）
     void sendGroupMessage(const std::string& content) {
         if (!m_loggedIn) {
             return;
@@ -261,19 +378,17 @@ public:
         m_networkManager->sendJsonMessage(MessageType::MSG_GROUP_CHAT, body);
     }
     
-    // 获取离线消息
-    void getOfflineMessages(bool deleteAfterGet = true) {
+    void getOfflineMessagesAsync(bool deleteAfterGet = true) {
         json body;
         body["deleteAfterGet"] = deleteAfterGet;
         
         m_networkManager->sendJsonMessage(MessageType::MSG_GET_OFFLINE_MESSAGES, body);
     }
     
-    // 获取聊天记录
-    void getChatHistory(uint64_t targetUserId, 
-                        uint64_t startTime = 0,
-                        uint64_t endTime = 0,
-                        int limit = 100) {
+    void getChatHistoryAsync(uint64_t targetUserId,
+                              uint64_t startTime = 0,
+                              uint64_t endTime = 0,
+                              int limit = 100) {
         json body;
         body["targetUserId"] = targetUserId;
         body["isGroup"] = false;
@@ -284,8 +399,7 @@ public:
         m_networkManager->sendJsonMessage(MessageType::MSG_GET_HISTORY, body);
     }
     
-    // 获取在线用户
-    void getOnlineUsers() {
+    void getOnlineUsersAsync() {
         m_networkManager->sendJsonMessage(MessageType::MSG_GET_ONLINE_USERS, json{});
     }
     
@@ -304,170 +418,208 @@ public:
     }
 
 private:
-    // 消息接收处理
+    // 私有构造函数（单例）
+    ClientManager() 
+        : m_loggedIn(false),
+          m_sequence(1) {
+        m_networkManager = std::make_shared<ClientNetworkManager>();
+        
+        // 设置网络回调
+        m_networkManager->setMessageCallback(
+            [this](MessageType type, const json& body) {
+                onMessageReceived(type, body);
+            }
+        );
+        
+        m_networkManager->setConnectionCallback(
+            [this](bool connected, const std::string& message) {
+                if (m_connectionCallback) {
+                    m_connectionCallback(connected, message);
+                }
+            }
+        );
+    }
+    
+    // ==================== 核心请求/响应机制 ====================
+    
+    std::optional<json> sendRequestWithResponse(MessageType requestType,
+                                                 MessageType expectedResponseType,
+                                                 const json& body,
+                                                 int timeoutMs) {
+        uint32_t seq = m_sequence++;
+        
+        // 创建异步结果
+        auto result = std::make_shared<AsyncResult<json>>();
+        
+        // 记录待处理请求
+        {
+            std::lock_guard<std::mutex> lock(m_pendingMutex);
+            PendingRequest request;
+            request.sequence = seq;
+            request.requestType = requestType;
+            request.expectedResponseType = expectedResponseType;
+            request.result = result;
+            m_pendingRequests[seq] = request;
+        }
+        
+        // 发送消息
+        m_networkManager->sendJsonMessage(requestType, body);
+        
+        // 等待响应
+        auto status = result->waitFor(timeoutMs);
+        
+        if (status == std::future_status::timeout) {
+            LOG_WARN_F("Request timeout (type: %u, seq: %u)",
+                       static_cast<uint32_t>(requestType), seq);
+            
+            // 清理待处理请求
+            std::lock_guard<std::mutex> lock(m_pendingMutex);
+            m_pendingRequests.erase(seq);
+            
+            return std::nullopt;
+        }
+        
+        try {
+            return result->get();
+        } catch (const std::exception& e) {
+            LOG_ERROR_F("Exception getting result: %s", e.what());
+            return std::nullopt;
+        }
+    }
+    
+    // ==================== 消息接收处理 ====================
+    
     void onMessageReceived(MessageType type, const json& body) {
         LOG_DEBUG_F("Received message type: %s", messageTypeToString(type).c_str());
         
+        // 首先检查是否有待处理的请求需要这个响应
+        {
+            std::lock_guard<std::mutex> lock(m_pendingMutex);
+            if (!m_pendingRequests.empty()) {
+                // 遍历所有待处理请求，找到匹配的响应类型
+                for (auto it = m_pendingRequests.begin(); it != m_pendingRequests.end(); ) {
+                    if (it->second.expectedResponseType == type) {
+                        // 设置结果
+                        it->second.result->setValue(body);
+                        it = m_pendingRequests.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+            }
+        }
+        
+        // 处理推送消息和回调
+        handlePushMessage(type, body);
+    }
+    
+    void handlePushMessage(MessageType type, const json& body) {
         switch (type) {
-            // 注册响应
             case MessageType::MSG_REGISTER_RESPONSE:
                 handleRegisterResponse(body);
                 break;
             
-            // 登录响应
             case MessageType::MSG_LOGIN_RESPONSE:
                 handleLoginResponse(body);
                 break;
             
-            // 登出响应
-            case MessageType::MSG_LOGOUT_RESPONSE:
-                handleLogoutResponse(body);
-                break;
-            
-            // 私聊消息
             case MessageType::MSG_PRIVATE_CHAT:
-                handlePrivateChat(body);
+                handleChatMessage(body, false);
                 break;
             
-            // 群聊消息
             case MessageType::MSG_GROUP_CHAT:
-                handleGroupChat(body);
+                handleChatMessage(body, true);
                 break;
             
-            // 好友列表响应
             case MessageType::MSG_FRIEND_LIST:
                 handleFriendList(body);
                 break;
             
-            // 离线消息响应
             case MessageType::MSG_OFFLINE_MESSAGES:
                 handleOfflineMessages(body);
                 break;
             
-            // 用户上线通知
             case MessageType::MSG_USER_ONLINE:
                 handleUserStatus(body, true);
                 break;
             
-            // 用户下线通知
             case MessageType::MSG_USER_OFFLINE:
                 handleUserStatus(body, false);
                 break;
             
-            // 在线用户列表
-            case MessageType::MSG_ONLINE_USERS_LIST:
-                handleOnlineUsers(body);
-                break;
-            
-            // 聊天记录响应
-            case MessageType::MSG_HISTORY_RESPONSE:
-                handleHistoryResponse(body);
-                break;
-            
-            // 添加好友响应
             case MessageType::MSG_ADD_FRIEND_RESPONSE:
                 handleAddFriendResponse(body);
                 break;
             
-            // 删除好友响应
             case MessageType::MSG_DELETE_FRIEND:
                 handleDeleteFriendResponse(body);
                 break;
             
+            case MessageType::MSG_HISTORY_RESPONSE:
+                handleHistoryResponse(body);
+                break;
+            
             default:
-                LOG_DEBUG_F("Unhandled message type: %u", static_cast<uint32_t>(type));
+                // 其他类型可能已被同步API处理
+                break;
         }
     }
     
     // ==================== 消息处理函数 ====================
     
     void handleRegisterResponse(const json& body) {
+        if (!m_registerCallback) return;
+        
         ResponseCode code = body.value("code", ResponseCode::ERR_UNKNOWN);
         std::string message = body.value("message", "");
-        
-        bool success = (code == ResponseCode::SUCCESS);
         uint64_t userId = 0;
         
-        if (success && body.contains("data")) {
-            auto& data = body["data"];
-            userId = data.value("userId", 0ULL);
-        }
-        
-        if (m_registerCallback) {
-            m_registerCallback(success, message, userId);
-        }
-        
-        if (success) {
+        if (code == ResponseCode::SUCCESS && body.contains("data")) {
+            userId = body["data"].value("userId", 0ULL);
             LOG_INFO_F("Register successful: user ID %lld", userId);
         } else {
             LOG_WARN_F("Register failed: %s", message.c_str());
         }
+        
+        m_registerCallback(OperationResult(code == ResponseCode::SUCCESS, message, userId));
+        m_registerCallback = nullptr;
     }
     
     void handleLoginResponse(const json& body) {
+        if (!m_loginCallback) return;
+        
         ResponseCode code = body.value("code", ResponseCode::ERR_UNKNOWN);
         std::string message = body.value("message", "");
+        UserInfo userInfo;
         
-        bool success = (code == ResponseCode::SUCCESS);
-        
-        if (success && body.contains("data")) {
+        if (code == ResponseCode::SUCCESS && body.contains("data")) {
             auto& data = body["data"];
+            userInfo.userId = data.value("userId", 0ULL);
+            userInfo.username = data.value("username", "");
+            userInfo.nickname = data.value("nickname", "");
+            userInfo.avatar = data.value("avatar", "");
+            userInfo.signature = data.value("signature", "");
+            userInfo.status = UserStatus::ONLINE;
             
-            m_currentUser.userId = data.value("userId", 0ULL);
-            m_currentUser.username = data.value("username", "");
-            m_currentUser.nickname = data.value("nickname", "");
-            m_currentUser.avatar = data.value("avatar", "");
-            m_currentUser.signature = data.value("signature", "");
-            m_currentUser.status = UserStatus::ONLINE;
-            
+            m_currentUser = userInfo;
             m_loggedIn = true;
             
-            // 检查是否有离线消息
-            bool hasOffline = data.value("hasOfflineMessages", false);
-            if (hasOffline) {
-                // 自动获取离线消息
-                getOfflineMessages();
-            }
-        }
-        
-        if (m_loginCallback) {
-            m_loginCallback(success, message, m_currentUser);
-        }
-        
-        if (success) {
-            LOG_INFO_F("Login successful: %s (ID: %lld)", 
-                      m_currentUser.username.c_str(), m_currentUser.userId);
-            
-            // 登录成功后获取好友列表
-            getFriendList();
+            LOG_INFO_F("Login successful: %s (ID: %lld)",
+                      userInfo.username.c_str(), userInfo.userId);
         } else {
             LOG_WARN_F("Login failed: %s", message.c_str());
         }
+        
+        m_loginCallback(LoginResult(code == ResponseCode::SUCCESS, message, userInfo));
+        m_loginCallback = nullptr;
     }
     
-    void handleLogoutResponse(const json& body) {
-        ResponseCode code = body.value("code", ResponseCode::ERR_UNKNOWN);
-        if (code == ResponseCode::SUCCESS) {
-            m_loggedIn = false;
-            LOG_INFO("Logout successful");
-        }
-    }
-    
-    void handlePrivateChat(const json& body) {
+    void handleChatMessage(const json& body, bool isGroup) {
         ChatMessage msg = body.get<ChatMessage>();
+        msg.isGroup = isGroup;
         
-        LOG_DEBUG_F("Received private message from %lld: %s",
-                   msg.fromUserId, msg.content.c_str());
-        
-        if (m_chatMessageCallback) {
-            m_chatMessageCallback(msg);
-        }
-    }
-    
-    void handleGroupChat(const json& body) {
-        ChatMessage msg = body.get<ChatMessage>();
-        
-        LOG_DEBUG_F("Received group message from %lld: %s",
+        LOG_DEBUG_F("Received %s message from %lld: %s",
+                   isGroup ? "group" : "private",
                    msg.fromUserId, msg.content.c_str());
         
         if (m_chatMessageCallback) {
@@ -550,13 +702,26 @@ private:
         }
     }
     
-    void handleOnlineUsers(const json& body) {
-        if (!body.contains("data") || !body["data"].contains("users")) {
-            return;
-        }
+    void handleAddFriendResponse(const json& body) {
+        ResponseCode code = body.value("code", ResponseCode::ERR_UNKNOWN);
+        std::string message = body.value("message", "");
         
-        auto& usersArray = body["data"]["users"];
-        LOG_INFO_F("Online users: %zu", usersArray.size());
+        if (code == ResponseCode::SUCCESS) {
+            LOG_INFO("Add friend successful");
+            // 重新获取好友列表
+            getFriendListAsync();
+        } else {
+            LOG_WARN_F("Add friend failed: %s", message.c_str());
+        }
+    }
+    
+    void handleDeleteFriendResponse(const json& body) {
+        ResponseCode code = body.value("code", ResponseCode::ERR_UNKNOWN);
+        
+        if (code == ResponseCode::SUCCESS) {
+            LOG_INFO("Delete friend successful");
+            getFriendListAsync();
+        }
     }
     
     void handleHistoryResponse(const json& body) {
@@ -575,27 +740,32 @@ private:
         }
     }
     
-    void handleAddFriendResponse(const json& body) {
-        ResponseCode code = body.value("code", ResponseCode::ERR_UNKNOWN);
-        std::string message = body.value("message", "");
-        
-        if (code == ResponseCode::SUCCESS) {
-            LOG_INFO("Add friend successful");
-            // 重新获取好友列表
-            getFriendList();
-        } else {
-            LOG_WARN_F("Add friend failed: %s", message.c_str());
-        }
-    }
+    // ==================== 成员变量 ====================
     
-    void handleDeleteFriendResponse(const json& body) {
-        ResponseCode code = body.value("code", ResponseCode::ERR_UNKNOWN);
-        
-        if (code == ResponseCode::SUCCESS) {
-            LOG_INFO("Delete friend successful");
-            getFriendList();
-        }
-    }
+    std::shared_ptr<ClientNetworkManager> m_networkManager;
+    
+    // 当前登录用户信息
+    UserInfo m_currentUser;
+    std::atomic<bool> m_loggedIn;
+    
+    // 好友列表
+    std::unordered_map<uint64_t, FriendInfo> m_friends;
+    mutable std::mutex m_friendsMutex;
+    
+    // 异步回调
+    std::function<void(OperationResult)> m_registerCallback;
+    std::function<void(LoginResult)> m_loginCallback;
+    ChatMessageCallback m_chatMessageCallback;
+    FriendListCallback m_friendListCallback;
+    UserStatusCallback m_userStatusCallback;
+    ConnectionCallback m_connectionCallback;
+    
+    // 消息序列号
+    std::atomic<uint32_t> m_sequence;
+    
+    // 待处理的同步请求
+    std::unordered_map<uint32_t, PendingRequest> m_pendingRequests;
+    std::mutex m_pendingMutex;
 };
 
 #endif // CLIENT_MANAGER_H
